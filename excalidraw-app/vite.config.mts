@@ -8,6 +8,8 @@ import checker from "vite-plugin-checker";
 import { createHtmlPlugin } from "vite-plugin-html";
 import Sitemap from "vite-plugin-sitemap";
 import { woff2BrowserPlugin } from "../scripts/woff2/woff2-vite-plugins";
+import { createUserDataApiHandler } from "./server/userDataApi.mjs";
+
 export default defineConfig(({ mode }) => {
   // To load .env variables
   const envVars = loadEnv(mode, `../`);
@@ -118,6 +120,19 @@ export default defineConfig(({ mode }) => {
       assetsInlineLimit: 0,
     },
     plugins: [
+      {
+        name: "excalidraw-user-data-api",
+        configureServer(server) {
+          const apiHandler = createUserDataApiHandler();
+          server.middlewares.use((req, res, next) => {
+            if (req.url?.startsWith("/api/")) {
+              apiHandler(req, res, next);
+              return;
+            }
+            next();
+          });
+        },
+      },
       Sitemap({
         hostname: "https://excalidraw.com",
         outDir: "build",

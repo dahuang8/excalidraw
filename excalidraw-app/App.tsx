@@ -36,6 +36,7 @@ import {
 import polyfill from "@excalidraw/excalidraw/polyfill";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { loadFromBlob } from "@excalidraw/excalidraw/data/blob";
+import { serializeAsJSON } from "@excalidraw/excalidraw/data/json";
 import { t } from "@excalidraw/excalidraw/i18n";
 
 import {
@@ -47,6 +48,7 @@ import {
   exportToPlus,
   share,
   youtubeIcon,
+  file as fileIcon,
 } from "@excalidraw/excalidraw/components/icons";
 import { isElementLink } from "@excalidraw/element";
 import {
@@ -103,10 +105,15 @@ import { AppFooter } from "./components/AppFooter";
 import { AppMainMenu } from "./components/AppMainMenu";
 import { AppWelcomeScreen } from "./components/AppWelcomeScreen";
 import {
+  ServerCanvasSwitcher,
+  type ServerSaveStatus,
+} from "./components/ServerCanvasSwitcher";
+import {
   ExportToExcalidrawPlus,
   exportToExcalidrawPlus,
 } from "./components/ExportToExcalidrawPlus";
 import { TopErrorBoundary } from "./components/TopErrorBoundary";
+import { UserDrawingsDialog } from "./components/UserDrawingsDialog";
 
 import {
   exportToBackend,
@@ -142,6 +149,14 @@ import DebugCanvas, {
 } from "./components/DebugCanvas";
 import { AIComponents } from "./components/AI";
 import { ExcalidrawPlusIframeExport } from "./ExcalidrawPlusIframeExport";
+import {
+  getCurrentUser,
+  listDrawings,
+  loadDrawingBlob,
+  saveDrawing as saveServerDrawing,
+  updateDrawing as updateServerDrawing,
+  UserServerError,
+} from "./data/userServer";
 
 import "./index.scss";
 
@@ -149,6 +164,7 @@ import { ExcalidrawPlusPromoBanner } from "./components/ExcalidrawPlusPromoBanne
 import { AppSidebar } from "./components/AppSidebar";
 
 import type { CollabAPI } from "./collab/Collab";
+import type { ServerDrawing, ServerUser } from "./data/userServer";
 
 polyfill();
 
@@ -212,6 +228,48 @@ const shareableLinkConfirmDialog = {
   actionLabel: t("overwriteConfirm.modal.shareableLink.button"),
   color: "danger",
 } as const;
+
+const SERVER_AUTOSAVE_DEBOUNCE = 1500;
+const ACTIVE_SERVER_DRAWING_STORAGE_KEY = "excalidraw-active-server-drawing";
+const DEFAULT_SERVER_CANVAS_NAME = "Untitled canvas";
+
+const readStoredActiveServerDrawing = (
+  user: ServerUser | null,
+): ServerDrawing | null => {
+  if (!user) {
+    return null;
+  }
+
+  try {
+    const stored = localStorage.getItem(ACTIVE_SERVER_DRAWING_STORAGE_KEY);
+    if (!stored) {
+      return null;
+    }
+    const parsed = JSON.parse(stored);
+    if (parsed?.username === user.username && parsed?.drawing?.id) {
+      return parsed.drawing;
+    }
+  } catch (error) {
+    localStorage.removeItem(ACTIVE_SERVER_DRAWING_STORAGE_KEY);
+  }
+
+  return null;
+};
+
+const storeActiveServerDrawing = (
+  user: ServerUser | null,
+  drawing: ServerDrawing | null,
+) => {
+  if (!user || !drawing) {
+    localStorage.removeItem(ACTIVE_SERVER_DRAWING_STORAGE_KEY);
+    return;
+  }
+
+  localStorage.setItem(
+    ACTIVE_SERVER_DRAWING_STORAGE_KEY,
+    JSON.stringify({ username: user.username, drawing }),
+  );
+};
 
 const initializeScene = async (opts: {
   collabAPI: CollabAPI | null;
@@ -675,6 +733,374 @@ const ExcalidrawWrapper = () => {
     };
   }, [excalidrawAPI]);
 
+  const [serverUser, setServerUser] = useState<ServerUser | null>(null);
+  const [activeServerDrawing, setActiveServerDrawing] =
+    useState<ServerDrawing | null>(null);
+  const [isUserDrawingsDialogOpen, setIsUserDrawingsDialogOpen] =
+    useState(false);
+  const [serverSaveStatus, setServerSaveStatus] =
+    useState<ServerSaveStatus>("idle");
+  const serverUserRef = useRef<ServerUser | null>(null);
+  const activeServerDrawingRef = useRef<ServerDrawing | null>(null);
+  const serverAutosaveTimerRef = useRef<number | null>(null);
+  const serverAutosaveInFlightRef = useRef(false);
+  const serverAutosaveQueuedRef = useRef(false);
+  const serverAutosavePromiseRef = useRef<Promise<void> | null>(null);
+  const serverAutosavePausedRef = useRef(false);
+  const serverLastCanvasRestoreUserRef = useRef<string | null>(null);
+
+  const updateActiveServerDrawing = useCallback(
+    (drawing: ServerDrawing | null) => {
+      activeServerDrawingRef.current = drawing;
+      setActiveServerDrawing(drawing);
+      storeActiveServerDrawing(serverUserRef.current, drawing);
+    },
+    [],
+  );
+
+  const clearServerAutosaveTimer = useCallback(() => {
+    if (serverAutosaveTimerRef.current) {
+      window.clearTimeout(serverAutosaveTimerRef.current);
+      serverAutosaveTimerRef.current = null;
+    }
+  }, []);
+
+  const performServerAutosave = useCallback(() => {
+    const user = serverUserRef.current;
+    if (!excalidrawAPI || !user) {
+      setServerSaveStatus("idle");
+      return Promise.resolve();
+    }
+
+    if (serverAutosaveInFlightRef.current) {
+      serverAutosaveQueuedRef.current = true;
+      setServerSaveStatus("pending");
+      return serverAutosavePromiseRef.current ?? Promise.resolve();
+    }
+
+    clearServerAutosaveTimer();
+    serverAutosaveInFlightRef.current = true;
+    setServerSaveStatus("saving");
+
+    const savePromise = Promise.resolve().then(async () => {
+      try {
+        const name = excalidrawAPI.getName() || DEFAULT_SERVER_CANVAS_NAME;
+        const serialized = serializeAsJSON(
+          excalidrawAPI.getSceneElements(),
+          excalidrawAPI.getAppState(),
+          excalidrawAPI.getFiles(),
+          "local",
+        );
+        const activeDrawing = activeServerDrawingRef.current;
+
+        let drawing: ServerDrawing;
+        try {
+          drawing = activeDrawing
+            ? await updateServerDrawing(activeDrawing.id, name, serialized)
+            : await saveServerDrawing(name, serialized);
+        } catch (error) {
+          if (
+            activeDrawing &&
+            error instanceof UserServerError &&
+            error.status === 404
+          ) {
+            drawing = await saveServerDrawing(name, serialized);
+          } else {
+            throw error;
+          }
+        }
+
+        if (serverUserRef.current?.username === user.username) {
+          updateActiveServerDrawing(drawing);
+          setServerSaveStatus("saved");
+        } else {
+          setServerSaveStatus("idle");
+        }
+      } catch (error) {
+        console.warn("Server autosave failed", error);
+        setServerSaveStatus("error");
+      } finally {
+        serverAutosaveInFlightRef.current = false;
+        if (serverAutosavePromiseRef.current === savePromise) {
+          serverAutosavePromiseRef.current = null;
+        }
+
+        if (serverAutosaveQueuedRef.current && serverUserRef.current) {
+          serverAutosaveQueuedRef.current = false;
+          clearServerAutosaveTimer();
+          setServerSaveStatus("pending");
+          serverAutosaveTimerRef.current = window.setTimeout(() => {
+            void performServerAutosave();
+          }, SERVER_AUTOSAVE_DEBOUNCE);
+        }
+      }
+    });
+
+    serverAutosavePromiseRef.current = savePromise;
+    return savePromise;
+  }, [clearServerAutosaveTimer, excalidrawAPI, updateActiveServerDrawing]);
+
+  const scheduleServerAutosave = useCallback(
+    (delay = SERVER_AUTOSAVE_DEBOUNCE) => {
+      if (
+        !serverUserRef.current ||
+        !excalidrawAPI ||
+        serverAutosavePausedRef.current
+      ) {
+        return;
+      }
+
+      clearServerAutosaveTimer();
+      setServerSaveStatus("pending");
+      serverAutosaveTimerRef.current = window.setTimeout(() => {
+        void performServerAutosave();
+      }, delay);
+    },
+    [clearServerAutosaveTimer, excalidrawAPI, performServerAutosave],
+  );
+
+  const loadServerDrawingIntoScene = useCallback(
+    async (drawing: ServerDrawing, toastMessage?: string) => {
+      if (!excalidrawAPI) {
+        return;
+      }
+
+      clearServerAutosaveTimer();
+      serverAutosaveQueuedRef.current = false;
+      serverAutosavePausedRef.current = true;
+      setServerSaveStatus("saving");
+
+      try {
+        const blob = await loadDrawingBlob(drawing.id);
+        const data = await loadFromBlob(
+          blob,
+          excalidrawAPI.getAppState(),
+          excalidrawAPI.getSceneElementsIncludingDeleted(),
+        );
+
+        if (data.files) {
+          excalidrawAPI.addFiles(Object.values(data.files));
+        }
+
+        excalidrawAPI.updateScene({
+          elements: data.elements || [],
+          appState: {
+            ...data.appState,
+            name: drawing.name,
+          },
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+        });
+        updateActiveServerDrawing(drawing);
+        setServerSaveStatus("saved");
+        if (toastMessage) {
+          excalidrawAPI.setToast({ message: toastMessage });
+        }
+      } finally {
+        window.setTimeout(() => {
+          serverAutosavePausedRef.current = false;
+        }, 0);
+      }
+    },
+    [clearServerAutosaveTimer, excalidrawAPI, updateActiveServerDrawing],
+  );
+
+  const restoreLastServerCanvas = useCallback(
+    async (user: ServerUser) => {
+      if (!excalidrawAPI) {
+        return;
+      }
+
+      serverLastCanvasRestoreUserRef.current = user.username;
+      clearServerAutosaveTimer();
+      serverAutosaveQueuedRef.current = false;
+
+      try {
+        setServerSaveStatus("saving");
+        const drawings = await listDrawings();
+        if (!drawings.length) {
+          updateActiveServerDrawing(null);
+          setServerSaveStatus("idle");
+          return;
+        }
+
+        const storedDrawing = readStoredActiveServerDrawing(user);
+        const drawing =
+          drawings.find((item) => item.id === user.lastActiveDrawingId) ||
+          drawings.find((item) => item.id === storedDrawing?.id) ||
+          drawings[0];
+
+        await loadServerDrawingIntoScene(drawing);
+      } catch (error) {
+        console.warn("Failed to restore server canvas", error);
+        setServerSaveStatus("error");
+        excalidrawAPI.setToast({
+          message:
+            error instanceof Error
+              ? error.message
+              : "Could not restore last canvas.",
+        });
+      }
+    },
+    [
+      clearServerAutosaveTimer,
+      excalidrawAPI,
+      loadServerDrawingIntoScene,
+      updateActiveServerDrawing,
+    ],
+  );
+
+  const handleServerUserChange = useCallback(
+    (user: ServerUser | null) => {
+      serverUserRef.current = user;
+      setServerUser(user);
+      updateActiveServerDrawing(readStoredActiveServerDrawing(user));
+
+      if (user) {
+        setServerSaveStatus("saving");
+        void restoreLastServerCanvas(user);
+      } else {
+        serverLastCanvasRestoreUserRef.current = null;
+        serverAutosavePausedRef.current = false;
+        setServerSaveStatus("idle");
+        clearServerAutosaveTimer();
+        serverAutosaveQueuedRef.current = false;
+      }
+    },
+    [
+      clearServerAutosaveTimer,
+      restoreLastServerCanvas,
+      updateActiveServerDrawing,
+    ],
+  );
+
+  useEffect(() => {
+    let isMounted = true;
+
+    getCurrentUser()
+      .then((user) => {
+        if (isMounted) {
+          serverUserRef.current = user;
+          setServerUser(user);
+          updateActiveServerDrawing(readStoredActiveServerDrawing(user));
+          if (user) {
+            setServerSaveStatus("saving");
+            if (serverLastCanvasRestoreUserRef.current !== user.username) {
+              void restoreLastServerCanvas(user);
+            }
+          } else {
+            serverLastCanvasRestoreUserRef.current = null;
+            setServerSaveStatus("idle");
+          }
+        }
+      })
+      .catch(() => {
+        // The app can still be served statically without the local user API.
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [restoreLastServerCanvas, updateActiveServerDrawing]);
+
+  useEffect(() => {
+    if (
+      serverUser &&
+      excalidrawAPI &&
+      serverLastCanvasRestoreUserRef.current !== serverUser.username
+    ) {
+      void restoreLastServerCanvas(serverUser);
+    }
+  }, [excalidrawAPI, restoreLastServerCanvas, serverUser]);
+
+  useEffect(() => clearServerAutosaveTimer, [clearServerAutosaveTimer]);
+
+  const handleRenameServerCanvas = useCallback(
+    (name: string) => {
+      if (!excalidrawAPI) {
+        return;
+      }
+
+      const nextName = name.trim() || DEFAULT_SERVER_CANVAS_NAME;
+      excalidrawAPI.updateScene({
+        appState: { name: nextName },
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+
+      const activeDrawing = activeServerDrawingRef.current;
+      if (activeDrawing) {
+        updateActiveServerDrawing({
+          ...activeDrawing,
+          name: nextName,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+
+      scheduleServerAutosave(250);
+    },
+    [excalidrawAPI, scheduleServerAutosave, updateActiveServerDrawing],
+  );
+
+  const handleNewServerCanvas = useCallback(async () => {
+    if (!excalidrawAPI) {
+      return;
+    }
+
+    if (!serverUserRef.current) {
+      setIsUserDrawingsDialogOpen(true);
+      return;
+    }
+
+    if (
+      activeServerDrawingRef.current ||
+      excalidrawAPI.getSceneElements().length > 0
+    ) {
+      await performServerAutosave();
+    }
+
+    clearServerAutosaveTimer();
+    serverAutosaveQueuedRef.current = false;
+    updateActiveServerDrawing(null);
+    excalidrawAPI.resetScene({ resetLoadingState: true });
+    excalidrawAPI.updateScene({
+      appState: { name: DEFAULT_SERVER_CANVAS_NAME },
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+    setServerSaveStatus("pending");
+    scheduleServerAutosave(0);
+  }, [
+    clearServerAutosaveTimer,
+    excalidrawAPI,
+    performServerAutosave,
+    scheduleServerAutosave,
+    updateActiveServerDrawing,
+  ]);
+
+  const handleSwitchServerCanvas = useCallback(
+    async (drawing: ServerDrawing) => {
+      if (!excalidrawAPI) {
+        return;
+      }
+
+      if (!serverUserRef.current) {
+        setIsUserDrawingsDialogOpen(true);
+        return;
+      }
+
+      try {
+        await performServerAutosave();
+        await loadServerDrawingIntoScene(drawing, `Loaded "${drawing.name}".`);
+      } catch (error) {
+        console.warn("Failed to switch server canvas", error);
+        setServerSaveStatus("error");
+        excalidrawAPI.setToast({
+          message:
+            error instanceof Error ? error.message : "Could not load canvas.",
+        });
+      }
+    },
+    [excalidrawAPI, loadServerDrawingIntoScene, performServerAutosave],
+  );
+
   const onChange = (
     elements: readonly OrderedExcalidrawElement[],
     appState: AppState,
@@ -725,6 +1151,8 @@ const ExcalidrawWrapper = () => {
         window.devicePixelRatio,
       );
     }
+
+    scheduleServerAutosave();
   };
 
   const [latestShareableLink, setLatestShareableLink] = useState<string | null>(
@@ -960,9 +1388,24 @@ const ExcalidrawWrapper = () => {
           return (
             <div className="excalidraw-ui-top-right">
               {excalidrawAPI?.getEditorInterface().formFactor === "desktop" && (
-                <ExcalidrawPlusPromoBanner
-                  isSignedIn={isExcalidrawPlusSignedUser}
-                />
+                <>
+                  <ServerCanvasSwitcher
+                    activeDrawingId={activeServerDrawing?.id ?? null}
+                    canvasName={
+                      excalidrawAPI.getName() || DEFAULT_SERVER_CANVAS_NAME
+                    }
+                    defaultCanvasName={DEFAULT_SERVER_CANVAS_NAME}
+                    saveStatus={serverSaveStatus}
+                    user={serverUser}
+                    onLoginRequest={() => setIsUserDrawingsDialogOpen(true)}
+                    onNewCanvas={handleNewServerCanvas}
+                    onRename={handleRenameServerCanvas}
+                    onSwitchCanvas={handleSwitchServerCanvas}
+                  />
+                  <ExcalidrawPlusPromoBanner
+                    isSignedIn={isExcalidrawPlusSignedUser}
+                  />
+                </>
               )}
 
               {collabError.message && <CollabError collabError={collabError} />}
@@ -985,8 +1428,10 @@ const ExcalidrawWrapper = () => {
       >
         <AppMainMenu
           onCollabDialogOpen={onCollabDialogOpen}
+          onUserDrawingsDialogOpen={() => setIsUserDrawingsDialogOpen(true)}
           isCollaborating={isCollaborating}
           isCollabEnabled={!isCollabDisabled}
+          serverUser={serverUser}
           theme={appTheme}
           setTheme={(theme) => setAppTheme(theme)}
           refresh={() => forceRefresh((prev) => !prev)}
@@ -1057,6 +1502,17 @@ const ExcalidrawWrapper = () => {
           }}
         />
 
+        {isUserDrawingsDialogOpen && excalidrawAPI && (
+          <UserDrawingsDialog
+            activeDrawing={activeServerDrawing}
+            excalidrawAPI={excalidrawAPI}
+            user={serverUser}
+            onActiveDrawingChange={updateActiveServerDrawing}
+            onUserChange={handleServerUserChange}
+            onCloseRequest={() => setIsUserDrawingsDialogOpen(false)}
+          />
+        )}
+
         <AppSidebar />
 
         {errorMessage && (
@@ -1126,6 +1582,24 @@ const ExcalidrawWrapper = () => {
               ],
               perform: async () => {
                 setShareDialogState({ isOpen: true, type: "share" });
+              },
+            },
+            {
+              label: "Server drawings",
+              category: DEFAULT_CATEGORIES.app,
+              predicate: true,
+              icon: fileIcon,
+              keywords: [
+                "server",
+                "account",
+                "login",
+                "signup",
+                "save",
+                "load",
+                "download",
+              ],
+              perform: () => {
+                setIsUserDrawingsDialogOpen(true);
               },
             },
             {
