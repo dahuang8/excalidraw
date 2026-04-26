@@ -1,4 +1,5 @@
 import {
+  file,
   loginIcon,
   ExcalLogo,
   eyeIcon,
@@ -15,10 +16,14 @@ import { isExcalidrawPlusSignedUser } from "../app_constants";
 
 import { saveDebugState } from "./DebugCanvas";
 
+import type { ServerUser } from "../data/userServer";
+
 export const AppMainMenu: React.FC<{
   onCollabDialogOpen: () => any;
+  onUserDrawingsDialogOpen: () => void;
   isCollaborating: boolean;
   isCollabEnabled: boolean;
+  serverUser: ServerUser | null;
   theme: Theme | "system";
   setTheme: (theme: Theme | "system") => void;
   refresh: () => void;
@@ -29,6 +34,15 @@ export const AppMainMenu: React.FC<{
       <MainMenu.DefaultItems.SaveToActiveFile />
       <MainMenu.DefaultItems.Export />
       <MainMenu.DefaultItems.SaveAsImage />
+      <MainMenu.Item
+        icon={file}
+        onSelect={props.onUserDrawingsDialogOpen}
+        data-testid="server-drawings-button"
+      >
+        {props.serverUser
+          ? `Server drawings (${props.serverUser.username})`
+          : "Log in to server"}
+      </MainMenu.Item>
       {props.isCollabEnabled && (
         <MainMenu.DefaultItems.LiveCollaborationTrigger
           isCollaborating={props.isCollaborating}
